@@ -2,11 +2,12 @@ package ensip15
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/adraffy/go-ens-normalize/util"
 )
 
+// Group is a set of characters that can be used together in a label,
+// usually a script, eg. "Latin" or "Restricted[Bopo]".
 type Group struct {
 	index         int
 	name          string
@@ -16,28 +17,53 @@ type Group struct {
 	secondary     util.RuneSet
 }
 
+// Name is the group's name without "Restricted[...]", eg. "Bopo".
 func (g *Group) Name() string {
 	return g.name
 }
+
+// String is the group's type in messages, eg. "Latin" or "Restricted[Bopo]".
 func (g *Group) String() string {
 	if g.restricted {
 		return fmt.Sprintf("Restricted[%s]", g.name)
-	} else {
-		return g.name
 	}
+	return g.name
 }
+
+// IsRestricted is true if the group can't be mixed with anything.
 func (g *Group) IsRestricted() bool {
 	return g.restricted
 }
+
+// IsCMWhitelisted is true if the group only allows precomposed combining
+// marks (and skips the non-spacing mark checks).
+func (g *Group) IsCMWhitelisted() bool {
+	return g.cmWhitelisted
+}
+
+// Primary is the group's own characters.
+func (g *Group) Primary() util.RuneSet {
+	return g.primary
+}
+
+// Secondary is the characters the group shares with others.
+func (g *Group) Secondary() util.RuneSet {
+	return g.secondary
+}
+
+// Contains is true if cp is valid in the group.
 func (g *Group) Contains(cp rune) bool {
 	return g.primary.Contains(cp) || g.secondary.Contains(cp)
 }
 
+// FindGroup returns the group with this name (without "Restricted[...]"), or nil.
 func (l *ENSIP15) FindGroup(name string) *Group {
-	i := slices.IndexFunc(l.groups, func(g *Group) bool {
-		return g.name == name
-	})
-	return l.groups[i]
+	for _, g := range l.groups {
+		if g.name == name {
+			return g
+		}
+	}
+	return nil
 }
 
 func decodeGroups(d *util.Decoder) (ret []*Group) {
@@ -59,63 +85,86 @@ func decodeGroups(d *util.Decoder) (ret []*Group) {
 	return ret
 }
 
-func (l *ENSIP15) determineGroup(unique []rune) (*Group, error) {
-	gs := slices.Clone(l.groups)
-	prev := len(gs)
+// determineGroup returns the first group (in spec order) that has every
+// character. unique is the label's distinct characters, in order.
+func (l *ENSIP15) determineGroup(unique, chars []rune) (*Group, error) {
+	groups := l.groups
+	var buf []*Group
 	for _, cp := range unique {
-		next := 0
-		for i := 0; i < prev; i++ {
-			if gs[i].Contains(cp) {
-				gs[next] = gs[i]
-				next++
+		next := buf[:0]
+		for _, g := range groups {
+			if g.Contains(cp) {
+				next = append(next, g)
 			}
 		}
-		if next == 0 {
-			for _, g := range gs {
-				if g.Contains(cp) {
-					return nil, l.createMixtureError(gs[0], cp)
-				}
+		if len(next) == 0 {
+			if !l.anyGroupContains(cp) {
+				return nil, l.errorDisallowed(cp)
 			}
-			return nil, fmt.Errorf("%w: %s", ErrDisallowedCharacter, l.SafeCodepoint(cp))
+			return nil, l.errorGroupMember(groups[0], cp, chars)
 		}
-		prev = next
-		if prev == 1 {
-			break
+		if len(next) == 1 {
+			return next[0], nil
 		}
+		// next can't alias l.groups, and filtering in place is safe
+		groups, buf = next, next
 	}
-	return gs[0], nil
+	return groups[0], nil
 }
 
-func (l *ENSIP15) checkGroup(group *Group, cps []rune) error {
-	for _, cp := range cps {
-		if !group.Contains(cp) {
-			return l.createMixtureError(group, cp)
+func (l *ENSIP15) anyGroupContains(cp rune) bool {
+	for _, g := range l.groups {
+		if g.Contains(cp) {
+			return true
 		}
 	}
-	if !group.cmWhitelisted {
-		decomposed := l.nf.NFD(cps)
-		e := len(decomposed)
-		for i := 1; i < e; i++ {
-			if l.nonSpacingMarks.Contains(decomposed[i]) {
-				j := i + 1
-				for ; j < e; j++ {
-					cp := decomposed[j]
-					if !l.nonSpacingMarks.Contains(cp) {
-						break
-					}
-					for k := i; k < j; k++ {
-						if decomposed[k] == cp {
-							return fmt.Errorf("%w: %s", ErrNSMDuplicate, l.SafeCodepoint((cp)))
-						}
-					}
+	return false
+}
+
+// checkGroup checks that every character is in the group and, for a group
+// without a combining mark whitelist, the combining mark rules.
+func (l *ENSIP15) checkGroup(g *Group, chars []rune) error {
+	for _, cp := range chars {
+		if !g.Contains(cp) {
+			return l.errorGroupMember(g, cp, chars)
+		}
+	}
+	if g.cmWhitelisted {
+		return nil
+	}
+	// a combining mark takes the script of its base (UAX-24), so the base
+	// must be one of the group's own characters, not one it shares
+	// (eg. Arabic "-" + U+064B). chars[0] can't be a combining mark.
+	base := chars[0]
+	for _, cp := range chars[1:] {
+		if !l.combiningMarks.Contains(cp) {
+			base = cp
+		} else if !g.primary.Contains(base) {
+			return newPlacementError(ErrCMInvalidBase, "combining mark on non-%s: \"%s + %s\"", g, l.SafeImplode([]rune{base}), l.SafeImplode([]rune{cp}))
+		}
+	}
+	decomposed := l.nf.NFD(chars)
+	e := len(decomposed)
+	for i := 1; i < e; i++ {
+		if !l.nonSpacingMarks.Contains(decomposed[i]) {
+			continue
+		}
+		j := i + 1
+		for ; j < e; j++ {
+			cp := decomposed[j]
+			if !l.nonSpacingMarks.Contains(cp) {
+				break
+			}
+			for k := i; k < j; k++ {
+				if decomposed[k] == cp {
+					return newError(ErrNSMDuplicate, "duplicate non-spacing marks: %s", l.SafeCodepoint(cp))
 				}
-				n := j - i
-				if n > l.maxNonSpacingMarks {
-					return fmt.Errorf("%w: %s (%d/%d)", ErrNSMExcessive, l.SafeImplode(decomposed[i-1:j]), n, l.maxNonSpacingMarks)
-				}
-				i = j
 			}
 		}
+		if n := j - i; n > l.maxNonSpacingMarks {
+			return newError(ErrNSMExcessive, "excessive non-spacing marks: %s (%d/%d)", l.quoted(decomposed[i-1:j], -1), n, l.maxNonSpacingMarks)
+		}
+		i = j
 	}
 	return nil
 }

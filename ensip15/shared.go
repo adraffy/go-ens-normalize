@@ -4,16 +4,14 @@ import (
 	"sync"
 )
 
-var shared *ENSIP15
-var once sync.Once
+var shared = sync.OnceValue(New)
 
+// Shared returns the singleton normalizer, decoded on first use.
 func Shared() *ENSIP15 {
-	once.Do(func() {
-		shared = New()
-	})
-	return shared
+	return shared()
 }
 
+// Normalize is Shared().Normalize, but panics on an invalid name.
 func Normalize(name string) string {
 	s, err := Shared().Normalize(name)
 	if err != nil {
@@ -22,6 +20,7 @@ func Normalize(name string) string {
 	return s
 }
 
+// Beautify is Shared().Beautify, but panics on an invalid name.
 func Beautify(name string) string {
 	s, err := Shared().Beautify(name)
 	if err != nil {
