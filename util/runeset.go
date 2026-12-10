@@ -1,10 +1,11 @@
 package util
 
 import (
+	"iter"
 	"slices"
-	"sort"
 )
 
+// RuneSet is an immutable set of codepoints.
 type RuneSet struct {
 	sorted []rune
 }
@@ -14,10 +15,8 @@ func NewRuneSetFromInts(v []int) RuneSet {
 	for i, x := range v {
 		sorted[i] = rune(x)
 	}
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i] < sorted[j]
-	})
-	return RuneSet{sorted}
+	slices.Sort(sorted)
+	return RuneSet{slices.Compact(sorted)}
 }
 
 func NewRuneSetFromKeys[T any](m map[rune]T) RuneSet {
@@ -25,9 +24,7 @@ func NewRuneSetFromKeys[T any](m map[rune]T) RuneSet {
 	for x := range m {
 		sorted = append(sorted, x)
 	}
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i] < sorted[j]
-	})
+	slices.Sort(sorted)
 	return RuneSet{sorted}
 }
 
@@ -50,8 +47,12 @@ func (set RuneSet) Filter(fn func(cp rune) bool) RuneSet {
 	return RuneSet{v}
 }
 
+// All iterates the codepoints in ascending order.
+func (set RuneSet) All() iter.Seq[rune] {
+	return slices.Values(set.sorted)
+}
+
+// ToArray returns the codepoints in ascending order.
 func (set RuneSet) ToArray() []rune {
-	v := make([]rune, len(set.sorted))
-	copy(v, set.sorted)
-	return v
+	return slices.Clone(set.sorted)
 }
