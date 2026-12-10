@@ -1,3 +1,4 @@
+// Package nf implements Unicode normalization (NFC and NFD) for ENSIP-15.
 package nf
 
 import (
@@ -41,6 +42,7 @@ func unpackCP(packed rune) rune {
 	return rune(packed & MASK)
 }
 
+// NF is a normalizer. It is safe for concurrent use.
 type NF struct {
 	unicodeVersion string
 	exclusions     util.RuneSet
@@ -50,6 +52,7 @@ type NF struct {
 	ranks          map[rune]byte
 }
 
+// New decodes the embedded tables.
 func New() *NF {
 	d := util.NewDecoder(compressed)
 	self := NF{}
@@ -110,13 +113,13 @@ func (nf *NF) composePair(a, b rune) rune {
 	}
 }
 
-type Packer struct {
+type packer struct {
 	nf    *NF
 	buf   []rune
 	check bool
 }
 
-func (p *Packer) add(cp rune) {
+func (p *packer) add(cp rune) {
 	if cc, ok := p.nf.ranks[cp]; ok {
 		p.check = true
 		cp |= rune(cc) << SHIFT
@@ -124,7 +127,7 @@ func (p *Packer) add(cp rune) {
 	p.buf = append(p.buf, cp)
 }
 
-func (p *Packer) fixOrder() {
+func (p *packer) fixOrder() {
 	if !p.check {
 		return
 	}
@@ -153,7 +156,7 @@ func (p *Packer) fixOrder() {
 }
 
 func (nf *NF) decomposed(cps []rune) []rune {
-	p := Packer{nf: nf}
+	p := packer{nf: nf}
 	var buf []rune
 	for _, cp0 := range cps {
 		cp := cp0
@@ -234,6 +237,7 @@ func (nf *NF) composedFromPacked(packed []rune) []rune {
 	return cps
 }
 
+// NFD returns the canonical decomposition.
 func (nf *NF) NFD(cps []rune) []rune {
 	v := nf.decomposed(cps)
 	for i, x := range v {
@@ -241,10 +245,13 @@ func (nf *NF) NFD(cps []rune) []rune {
 	}
 	return v
 }
+
+// NFC returns the canonical composition.
 func (nf *NF) NFC(cps []rune) []rune {
 	return nf.composedFromPacked(nf.decomposed(cps))
 }
 
+// UnicodeVersion is the version of the tables, eg. "18.0.0".
 func (nf *NF) UnicodeVersion() string {
 	return nf.unicodeVersion
 }

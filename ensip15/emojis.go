@@ -1,6 +1,8 @@
 package ensip15
 
 import (
+	"slices"
+
 	"github.com/adraffy/go-ens-normalize/util"
 )
 
@@ -9,6 +11,7 @@ const (
 	ZWJ  = 0x200D
 )
 
+// EmojiSequence is an emoji: Normalized has no FE0F, Beautified is fully-qualified.
 type EmojiSequence struct {
 	normalized []rune
 	beautified []rune
@@ -27,25 +30,13 @@ func (seq EmojiSequence) IsMangled() bool {
 	return len(seq.normalized) < len(seq.beautified)
 }
 func (seq EmojiSequence) HasZWJ() bool {
-	for _, x := range seq.beautified {
-		if x == ZWJ {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(seq.beautified, ZWJ)
 }
 
 func decodeEmojis(d *util.Decoder, prev []rune) (v []EmojiSequence) {
 	for _, cp := range d.ReadSortedAscending(d.ReadUnsigned()) {
-		beautified := make([]rune, 0, len(prev)+1)
-		beautified = append(beautified, prev...)
-		beautified = append(beautified, rune(cp))
-		normalized := make([]rune, 0, len(beautified))
-		for _, x := range beautified {
-			if x != FE0F {
-				normalized = append(normalized, x)
-			}
-		}
+		beautified := append(slices.Clone(prev), rune(cp))
+		normalized := slices.DeleteFunc(slices.Clone(beautified), func(x rune) bool { return x == FE0F })
 		if len(normalized) == len(beautified) {
 			normalized = beautified
 		}
@@ -60,45 +51,49 @@ func decodeEmojis(d *util.Decoder, prev []rune) (v []EmojiSequence) {
 	return v
 }
 
-type EmojiNode struct {
+type emojiNode struct {
 	emoji    *EmojiSequence
-	children map[rune]*EmojiNode
+	children map[rune]*emojiNode
 }
 
-func (node *EmojiNode) Child(cp rune) *EmojiNode {
+func (node *emojiNode) child(cp rune) *emojiNode {
 	if node.children == nil {
-		node.children = make(map[rune]*EmojiNode)
+		node.children = make(map[rune]*emojiNode)
 	}
 	child, ok := node.children[cp]
 	if !ok {
-		child = &EmojiNode{}
+		child = &emojiNode{}
 		node.children[cp] = child
 	}
 	return child
 }
 
-func makeEmojiTree(all []EmojiSequence) *EmojiNode {
-	root := &EmojiNode{}
-	for _, emoji := range all {
-		v := []*EmojiNode{root}
+// makeEmojiTree: FE0F is optional everywhere it appears in the fully-qualified form.
+func makeEmojiTree(all []EmojiSequence) *emojiNode {
+	root := &emojiNode{}
+	for i := range all {
+		emoji := &all[i]
+		v := []*emojiNode{root}
 		for _, cp := range emoji.beautified {
 			if cp == FE0F {
 				for _, node := range v {
-					v = append(v, node.Child(cp))
+					v = append(v, node.child(cp))
 				}
 			} else {
 				for i, node := range v {
-					v[i] = node.Child(cp)
+					v[i] = node.child(cp)
 				}
 			}
 		}
 		for _, node := range v {
-			node.emoji = &emoji
+			node.emoji = emoji
 		}
 	}
 	return root
 }
 
+// ParseEmojiAt returns the longest emoji at cps[pos:] and the position after
+// it, or (nil, -1).
 func (l *ENSIP15) ParseEmojiAt(cps []rune, pos int) (emoji *EmojiSequence, end int) {
 	end = -1
 	node := l.emojiRoot

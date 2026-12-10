@@ -1,9 +1,10 @@
+// Package ensip15 implements ENS name normalization (ENSIP-15).
+// https://docs.ens.domains/ensip/15
 package ensip15
 
 import (
 	_ "embed"
-	"fmt"
-	"sort"
+	"slices"
 
 	"github.com/adraffy/go-ens-normalize/nf"
 	"github.com/adraffy/go-ens-normalize/util"
@@ -12,27 +13,26 @@ import (
 //go:embed spec.bin
 var compressed []byte
 
+// ENSIP15 is a normalizer. It is safe for concurrent use.
 type ENSIP15 struct {
-	nf                   *nf.NF
-	shouldEscape         util.RuneSet
-	ignored              util.RuneSet
-	combiningMarks       util.RuneSet
-	nonSpacingMarks      util.RuneSet
-	maxNonSpacingMarks   int
-	nfcCheck             util.RuneSet
-	fenced               map[rune]string
-	mapped               map[rune][]rune
-	groups               []*Group
-	emojis               []EmojiSequence
-	emojiRoot            *EmojiNode
-	possiblyValid        util.RuneSet
-	wholes               []Whole
-	confusables          map[rune]Whole
-	uniqueNonConfusables util.RuneSet
-	_LATIN               *Group
-	_GREEK               *Group
-	_ASCII               *Group
-	_EMOJI               *Group
+	nf                 *nf.NF
+	shouldEscape       util.RuneSet
+	ignored            util.RuneSet
+	combiningMarks     util.RuneSet
+	nonSpacingMarks    util.RuneSet
+	maxNonSpacingMarks int
+	nfcCheck           util.RuneSet
+	fenced             map[rune]string
+	mapped             map[rune][]rune
+	groups             []*Group
+	emojis             []EmojiSequence
+	emojiRoot          *emojiNode
+	possiblyValid      util.RuneSet
+	wholes             []*Whole
+	wholeMap           map[rune]*Whole
+	_GREEK             *Group
+	_ASCII             *Group
+	_EMOJI             *Group
 }
 
 func decodeNamedCodepoints(d *util.Decoder) map[rune]string {
@@ -53,22 +53,23 @@ func decodeMapped(d *util.Decoder) map[rune][]rune {
 		keys := d.ReadSortedUnique()
 		n := len(keys)
 		m := make([][]rune, n)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			m[i] = make([]rune, w)
 		}
-		for j := 0; j < w; j++ {
+		for j := range w {
 			v := d.ReadUnsortedDeltas(n)
-			for i := 0; i < n; i++ {
+			for i := range n {
 				m[i][j] = rune(v[i])
 			}
 		}
-		for i := 0; i < n; i++ {
+		for i := range n {
 			ret[rune(keys[i])] = m[i]
 		}
 	}
 	return ret
 }
 
+// New decodes the embedded spec. Use Shared() unless you need a separate instance.
 func New() *ENSIP15 {
 	d := util.NewDecoder(compressed)
 	l := ENSIP15{}
@@ -83,62 +84,46 @@ func New() *ENSIP15 {
 	l.mapped = decodeMapped(d)
 	l.groups = decodeGroups(d)
 	l.emojis = decodeEmojis(d, nil)
-	l.wholes, l.confusables = decodeWholes(d, l.groups)
+	l.wholes = decodeWholes(d)
 	d.AssertEOF()
 
-	sort.Slice(l.emojis, func(i, j int) bool {
-		return compareRunes(l.emojis[i].normalized, l.emojis[j].normalized) < 0
+	slices.SortFunc(l.emojis, func(a, b EmojiSequence) int {
+		return compareRunes(a.normalized, b.normalized)
 	})
-
 	l.emojiRoot = makeEmojiTree(l.emojis)
+	l.wholeMap = makeWholeMap(l.wholes, l.groups)
 
-	union := make(map[rune]bool)
-	multi := make(map[rune]bool)
+	// every codepoint that can appear in a valid label, including NFD parts
+	possiblyValid := make(map[rune]bool)
 	for _, g := range l.groups {
-		for _, cp := range append(g.primary.ToArray(), g.secondary.ToArray()...) {
-			if union[cp] {
-				multi[cp] = true
-			} else {
-				union[cp] = true
+		for _, set := range []util.RuneSet{g.primary, g.secondary} {
+			for cp := range set.All() {
+				possiblyValid[cp] = true
 			}
 		}
 	}
-
-	possiblyValid := make(map[rune]bool)
-	for cp := range union {
-		possiblyValid[cp] = true
-		for _, cp := range l.nf.NFD([]rune{cp}) {
-			possiblyValid[cp] = true
+	union := util.NewRuneSetFromKeys(possiblyValid)
+	for cp := range union.All() {
+		for _, x := range l.nf.NFD([]rune{cp}) {
+			possiblyValid[x] = true
 		}
 	}
 	l.possiblyValid = util.NewRuneSetFromKeys(possiblyValid)
 
-	for cp := range multi {
-		delete(union, cp)
-	}
-	for cp := range l.confusables {
-		delete(union, cp)
-	}
-	l.uniqueNonConfusables = util.NewRuneSetFromKeys(union)
-
-	// direct group references
-	l._LATIN = l.FindGroup("Latin")
 	l._GREEK = l.FindGroup("Greek")
 	l._ASCII = &Group{
-		index:         -1,
-		restricted:    false,
-		name:          "ASCII",
-		cmWhitelisted: false,
-		primary:       l.possiblyValid.Filter(func(cp rune) bool { return cp < 0x80 }),
+		index:   -1,
+		name:    "ASCII",
+		primary: l.possiblyValid.Filter(func(cp rune) bool { return cp < 0x80 }),
 	}
 	l._EMOJI = &Group{
-		index:         -1,
-		restricted:    false,
-		cmWhitelisted: false,
+		index: -1,
+		name:  "Emoji",
 	}
 	return &l
 }
 
+// Normalize returns the normalized name, or an *InvalidLabelError.
 func (l *ENSIP15) Normalize(name string) (string, error) {
 	return l.transform(
 		name,
@@ -146,8 +131,7 @@ func (l *ENSIP15) Normalize(name string) (string, error) {
 		func(e EmojiSequence) []rune { return e.normalized },
 		func(tokens []OutputToken) (string, error) {
 			cps := FlattenTokens(tokens)
-			_, err := l.checkValidLabel(cps, tokens)
-			if err != nil {
+			if _, err := l.checkValidLabel(cps, tokens); err != nil {
 				return "", err
 			}
 			return string(cps), nil
@@ -155,6 +139,8 @@ func (l *ENSIP15) Normalize(name string) (string, error) {
 	)
 }
 
+// Beautify is like Normalize, but emoji keep FE0F, and ξ becomes Ξ in labels
+// that aren't Greek.
 func (l *ENSIP15) Beautify(name string) (string, error) {
 	return l.transform(
 		name,
@@ -168,9 +154,8 @@ func (l *ENSIP15) Beautify(name string) (string, error) {
 			}
 			if g != l._GREEK {
 				for i, x := range cps {
-					// ξ => Ξ if not greek
-					if x == 0x3BE {
-						cps[i] = 0x39E
+					if x == xiSmall {
+						cps[i] = xiCapital
 					}
 				}
 			}
@@ -179,6 +164,9 @@ func (l *ENSIP15) Beautify(name string) (string, error) {
 	)
 }
 
+// NormalizeFragment maps and normalizes (NFC, or NFD if decompose) part of
+// a name without validating it, eg. for substring search. It only fails on
+// disallowed characters.
 func (l *ENSIP15) NormalizeFragment(frag string, decompose bool) (string, error) {
 	nf := l.nf.NFC
 	if decompose {
@@ -206,41 +194,71 @@ func (l *ENSIP15) transform(
 		tokens, err := l.outputTokenize(cps, nf, ef)
 		if err == nil {
 			var norm string
-			norm, err = normalizer(tokens)
-			if err == nil {
+			if norm, err = normalizer(tokens); err == nil {
 				labels[i] = norm
 				continue
 			}
 		}
-		if len(labels) > 0 {
-			err = fmt.Errorf("invalid label \"%s\": %w", l.SafeImplode(cps), err)
-		}
-		return "", err
+		return "", l.invalidLabel(i, len(labels), label, err)
 	}
 	return Join(labels), nil
 }
 
+func (l *ENSIP15) invalidLabel(index, count int, label string, err error) *InvalidLabelError {
+	msg := err.Error()
+	if count > 1 {
+		msg = "Invalid label " + l.quoted([]rune(label), 63) + ": " + msg
+	}
+	return &InvalidLabelError{Index: index, Label: label, Err: err, msg: msg}
+}
+
+// Label is one label of a name, from Labels.
+type Label struct {
+	Input  string // the label as it was input
+	Output string // the normalized label, if valid
+	// Group is the label's type: a group from the spec, or ASCIIGroup() or
+	// EmojiGroup(). Group.String() is eg. "Latin", "Common" or "Restricted[Bopo]".
+	Group *Group
+	Err   *InvalidLabelError // why the label is invalid, or nil
+}
+
+// Labels normalizes each label of a name separately. Unlike Normalize, it
+// doesn't stop at the first invalid label.
+func (l *ENSIP15) Labels(name string) []Label {
+	labels := Split(name)
+	ret := make([]Label, len(labels))
+	for i, label := range labels {
+		ret[i].Input = label
+		tokens, err := l.outputTokenize([]rune(label), l.nf.NFC, func(e EmojiSequence) []rune { return e.normalized })
+		if err == nil {
+			cps := FlattenTokens(tokens)
+			var g *Group
+			if g, err = l.checkValidLabel(cps, tokens); err == nil {
+				ret[i].Output = string(cps)
+				ret[i].Group = g
+				continue
+			}
+		}
+		ret[i].Err = l.invalidLabel(i, len(labels), label, err)
+	}
+	return ret
+}
+
 func checkLeadingUnderscore(cps []rune) error {
-	const UNDERSCORE = 0x5F
 	allowed := true
 	for _, cp := range cps {
 		if allowed {
-			if cp != UNDERSCORE {
-				allowed = false
-			}
-		} else {
-			if cp == UNDERSCORE {
-				return ErrLeadingUnderscore
-			}
+			allowed = cp == underscore
+		} else if cp == underscore {
+			return newError(ErrLeadingUnderscore, "%s", ErrLeadingUnderscore)
 		}
 	}
 	return nil
 }
 
 func checkLabelExtension(cps []rune) error {
-	const HYPHEN = 0x2D
-	if len(cps) >= 4 && cps[2] == HYPHEN && cps[3] == HYPHEN {
-		return fmt.Errorf("%w: %s", ErrInvalidLabelExtension, string(cps[:4]))
+	if len(cps) >= 4 && cps[2] == hyphen && cps[3] == hyphen {
+		return newError(ErrInvalidLabelExtension, "invalid label extension: \"%s\"", string(cps[:4]))
 	}
 	return nil
 }
@@ -251,10 +269,9 @@ func (l *ENSIP15) checkCombiningMarks(tokens []OutputToken) error {
 			cp := x.Codepoints[0]
 			if l.combiningMarks.Contains(cp) {
 				if i == 0 {
-					return fmt.Errorf("%v: %s", ErrCMLeading, l.SafeCodepoint(cp))
-				} else {
-					return fmt.Errorf("%v: %s + %s", ErrCMAfterEmoji, tokens[i-1].Emoji.Beautified(), l.SafeCodepoint(cp))
+					return newPlacementError(ErrCMLeading, "leading combining mark")
 				}
+				return newPlacementError(ErrCMAfterEmoji, "emoji + combining mark: \"%s + %s\"", string(tokens[i-1].Codepoints), l.SafeImplode([]rune{cp}))
 			}
 		}
 	}
@@ -262,32 +279,30 @@ func (l *ENSIP15) checkCombiningMarks(tokens []OutputToken) error {
 }
 
 func (l *ENSIP15) checkFenced(cps []rune) error {
-	name, ok := l.fenced[cps[0]]
-	if ok {
-		return fmt.Errorf("%w: %s", ErrFencedLeading, name)
+	if name, ok := l.fenced[cps[0]]; ok {
+		return newPlacementError(ErrFencedLeading, "leading %s", name)
 	}
 	n := len(cps)
 	lastPos := -1
 	var lastName string
 	for i := 1; i < n; i++ {
-		name, ok := l.fenced[cps[i]]
-		if ok {
+		if name, ok := l.fenced[cps[i]]; ok {
 			if lastPos == i {
-				return fmt.Errorf("%w: %s + %s", ErrFencedAdjacent, lastName, name)
+				return newPlacementError(ErrFencedAdjacent, "%s + %s", lastName, name)
 			}
 			lastPos = i + 1
 			lastName = name
 		}
 	}
 	if lastPos == n {
-		return fmt.Errorf("%w: %s", ErrFencedTrailing, lastName)
+		return newPlacementError(ErrFencedTrailing, "trailing %s", lastName)
 	}
 	return nil
 }
 
 func (l *ENSIP15) checkValidLabel(cps []rune, tokens []OutputToken) (*Group, error) {
 	if len(cps) == 0 {
-		return nil, ErrEmptyLabel
+		return nil, newError(ErrEmptyLabel, "%s", ErrEmptyLabel)
 	}
 	if err := checkLeadingUnderscore(cps); err != nil {
 		return nil, err
@@ -305,7 +320,7 @@ func (l *ENSIP15) checkValidLabel(cps []rune, tokens []OutputToken) (*Group, err
 			chars = append(chars, t.Codepoints...)
 		}
 	}
-	if hasEmoji && len(chars) == 0 {
+	if len(chars) == 0 {
 		return l._EMOJI, nil
 	}
 	if err := l.checkCombiningMarks(tokens); err != nil {
@@ -315,7 +330,7 @@ func (l *ENSIP15) checkValidLabel(cps []rune, tokens []OutputToken) (*Group, err
 		return nil, err
 	}
 	unique := uniqueRunes(chars)
-	group, err := l.determineGroup(unique)
+	group, err := l.determineGroup(unique, chars)
 	if err != nil {
 		return nil, err
 	}

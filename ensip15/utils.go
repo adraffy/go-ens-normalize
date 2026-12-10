@@ -5,22 +5,36 @@ import (
 	"strings"
 )
 
+const (
+	hyphen     = 0x2D
+	underscore = 0x5F
+	stop       = "."
+	ellipsis   = 0x2026
+	dottedCirc = 0x25CC
+	lrm        = 0x200E // U+200E LEFT-TO-RIGHT MARK
+	xiSmall    = 0x3BE
+	xiCapital  = 0x39E
+)
+
+// Join joins labels with ".".
 func Join(labels []string) string {
-	return strings.Join(labels, ".")
+	return strings.Join(labels, stop)
 }
 
+// Split splits a name into labels. The empty name has no labels.
 func Split(name string) []string {
 	if len(name) == 0 {
 		return nil // empty name allowance
 	}
-	return strings.Split(name, ".")
+	return strings.Split(name, stop)
 }
 
+// ToHexSequence formats codepoints as hex: "61 1F600".
 func ToHexSequence(cps []rune) string {
 	var sb strings.Builder
 	for i, cp := range cps {
 		if i > 0 {
-			sb.WriteRune(' ')
+			sb.WriteByte(' ')
 		}
 		appendHex(&sb, cp)
 	}
@@ -28,13 +42,13 @@ func ToHexSequence(cps []rune) string {
 }
 
 func appendHex(sb *strings.Builder, cp rune) {
-	sb.WriteString(fmt.Sprintf("%02X", cp))
+	fmt.Fprintf(sb, "%02X", cp)
 }
 
 func appendHexEscape(sb *strings.Builder, cp rune) {
-	sb.WriteRune('{')
+	sb.WriteByte('{')
 	appendHex(sb, cp)
-	sb.WriteRune('}')
+	sb.WriteByte('}')
 }
 
 func isASCII(cps []rune) bool {
@@ -47,11 +61,11 @@ func isASCII(cps []rune) bool {
 }
 
 func uniqueRunes(cps []rune) []rune {
-	set := make(map[rune]bool)
+	seen := make(map[rune]struct{}, len(cps))
 	v := make([]rune, 0, len(cps))
 	for _, cp := range cps {
-		if !set[cp] {
-			set[cp] = true
+		if _, ok := seen[cp]; !ok {
+			seen[cp] = struct{}{}
 			v = append(v, cp)
 		}
 	}
@@ -59,39 +73,52 @@ func uniqueRunes(cps []rune) []rune {
 }
 
 func compareRunes(a, b []rune) int {
-	c := len(a) - len(b)
-	if c != 0 {
+	if c := len(a) - len(b); c != 0 {
 		return c
 	}
-	for i, aa := range a {
-		switch {
-		case aa < b[i]:
-			return -1
-		case aa > b[i]:
-			return 1
+	for i, x := range a {
+		if c := int(x) - int(b[i]); c != 0 {
+			return c
 		}
 	}
 	return 0
 }
 
+// SafeCodepoint formats a codepoint for an error message: "x"‎ {78}.
+// A codepoint that shouldn't be printed is only {XX}.
 func (l *ENSIP15) SafeCodepoint(cp rune) string {
 	var sb strings.Builder
 	if !l.shouldEscape.Contains(cp) {
-		sb.WriteRune('"')
-		l.safeImplode(&sb, []rune{cp})
-		sb.WriteRune('"')
-		sb.WriteRune(' ')
+		l.appendQuoted(&sb, []rune{cp}, -1)
+		sb.WriteByte(' ')
 	}
 	appendHexEscape(&sb, cp)
 	return sb.String()
 }
 
-func (l *ENSIP15) safeImplode(sb *strings.Builder, cps []rune) {
+// SafeImplode formats codepoints for an error message: a leading combining
+// mark gets a dotted circle (◌), and codepoints that shouldn't be printed
+// become {XX}.
+func (l *ENSIP15) SafeImplode(cps []rune) string {
+	var sb strings.Builder
+	l.safeImplode(&sb, cps, -1)
+	return sb.String()
+}
+
+// safeImplode truncates to limit codepoints (with an ellipsis) if limit >= 0.
+func (l *ENSIP15) safeImplode(sb *strings.Builder, cps []rune, limit int) {
 	if len(cps) == 0 {
 		return
 	}
 	if l.combiningMarks.Contains(cps[0]) {
-		sb.WriteRune(0x25CC)
+		sb.WriteRune(dottedCirc)
+	}
+	if limit >= 0 && len(cps) > limit {
+		half := limit >> 1
+		v := make([]rune, 0, 2*half+1)
+		v = append(v, cps[:half]...)
+		v = append(v, ellipsis)
+		cps = append(v, cps[len(cps)-half:]...)
 	}
 	for _, cp := range cps {
 		if l.shouldEscape.Contains(cp) {
@@ -100,14 +127,20 @@ func (l *ENSIP15) safeImplode(sb *strings.Builder, cps []rune) {
 			sb.WriteRune(cp)
 		}
 	}
-	// some messages can be mixed-directional and result in spillover
-	// use 200E after a input string to reset the bidi direction
-	// https://www.w3.org/International/questions/qa-bidi-unicode-controls#exceptions
-	sb.WriteRune(0x200E)
 }
 
-func (l *ENSIP15) SafeImplode(cps []rune) string {
+// appendQuoted writes "..." followed by U+200E: the text can be
+// right-to-left, and the mark stops it from reordering what follows.
+// https://www.w3.org/International/questions/qa-bidi-unicode-controls#exceptions
+func (l *ENSIP15) appendQuoted(sb *strings.Builder, cps []rune, limit int) {
+	sb.WriteByte('"')
+	l.safeImplode(sb, cps, limit)
+	sb.WriteByte('"')
+	sb.WriteRune(lrm)
+}
+
+func (l *ENSIP15) quoted(cps []rune, limit int) string {
 	var sb strings.Builder
-	l.safeImplode(&sb, cps)
+	l.appendQuoted(&sb, cps, limit)
 	return sb.String()
 }

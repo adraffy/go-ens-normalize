@@ -4,6 +4,7 @@ import (
 	"fmt"
 )
 
+// OutputToken is a run of text (NFC) or an emoji.
 type OutputToken struct {
 	Codepoints []rune
 	Emoji      *EmojiSequence
@@ -12,11 +13,11 @@ type OutputToken struct {
 func (ot OutputToken) String() string {
 	if ot.Emoji != nil {
 		return fmt.Sprintf("Emoji[%s]", ToHexSequence(ot.Emoji.normalized))
-	} else {
-		return fmt.Sprintf("Text[%s]", ToHexSequence(ot.Codepoints))
 	}
+	return fmt.Sprintf("Text[%s]", ToHexSequence(ot.Codepoints))
 }
 
+// FlattenTokens concatenates the tokens' codepoints.
 func FlattenTokens(tokens []OutputToken) []rune {
 	n := 0
 	for _, x := range tokens {
@@ -56,7 +57,7 @@ func (l *ENSIP15) outputTokenize(
 			} else if mapped, ok := l.mapped[cp]; ok {
 				buf = append(buf, mapped...)
 			} else if !l.ignored.Contains(cp) {
-				return nil, fmt.Errorf("%w: %s", ErrDisallowedCharacter, l.SafeCodepoint(cp))
+				return nil, l.errorDisallowed(cp)
 			}
 			i++
 		}
